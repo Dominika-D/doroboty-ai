@@ -102,31 +102,91 @@ export function normalizeContribution(value: Contribution | undefined): Contribu
   if (filled < contributionFields.length) throw new Error(INCOMPLETE_CONTRIBUTION_MESSAGE);
   return card;
 }
-const firstSentence = (value: string, max = 180) => {
-  const sentence = value.split(/(?<=[.!?])\s/)[0] ?? value;
-  return sentence.length > max ? `${sentence.slice(0, max - 1).trimEnd()}…` : sentence;
-};
+/** Removes a label the candidate typed at the start of an answer, e.g. "Decyzja:" or "Moja część pracy (PM):". */
+function stripLeadingLabel(value: string) {
+  let text = value.trim();
+  const firstLine = text.split(/\n/)[0] ?? "";
+  if (/:\s*$/.test(firstLine) && firstLine.length <= 80 && text.includes("\n")) {
+    text = text.slice(firstLine.length).trim();
+  }
+  const inline = text.match(/^([^.!?:\n]{1,60}):\s+(?=\S)/);
+  if (inline && !/\d/.test(inline[1])) text = text.slice(inline[0].length);
+  return text;
+}
+/** Turns line breaks, list markers and spaced dashes into plain prose. */
+function toProse(value: string) {
+  return stripLeadingLabel(value)
+    .split(/\n+/)
+    .map((line) => line.replace(/^\s*(?:[-–—•*]|\d+[.)])\s+/, "").trim())
+    .filter(Boolean)
+    .map((line) => (/[.!?:;,]$/.test(line) ? line : `${line}.`))
+    .join(" ")
+    .replace(/\s+[–—-]\s+/g, ", ")
+    .replace(/\s*…\s*/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .replace(/,\s*([.!?])/g, "$1")
+    .trim();
+}
+const ensureStop = (sentence: string) => (/[.!?]$/.test(sentence) ? sentence : `${sentence}.`);
+/** Shortens one long sentence at the last clause boundary before the limit; never cuts a word. */
+function shortenSentence(sentence: string, max: number) {
+  if (sentence.length <= max) return ensureStop(sentence);
+  const head = sentence.slice(0, max);
+  const cut = Math.max(head.lastIndexOf(", "), head.lastIndexOf("; "));
+  if (cut >= max * 0.4) return ensureStop(head.slice(0, cut).trim());
+  const space = head.lastIndexOf(" ");
+  return ensureStop(
+    head
+      .slice(0, space > 0 ? space : max)
+      .replace(/[,;:(]+$/, "")
+      .trim(),
+  );
+}
+/** Whole sentences from an answer, within a character budget (the first sentence is always kept). */
+function summarise(value: string, budget: number, maxSentences = 3) {
+  const sentences = toProse(value)
+    .split(/(?<=[.!?])\s+/)
+    .map((sentence) => sentence.trim())
+    .filter(Boolean);
+  const picked: string[] = [];
+  let length = 0;
+  for (const sentence of sentences.slice(0, maxSentences)) {
+    if (picked.length === 0) {
+      const first = shortenSentence(sentence, budget);
+      picked.push(first);
+      length = first.length;
+      continue;
+    }
+    if (length + sentence.length + 1 > budget) break;
+    picked.push(ensureStop(sentence));
+    length += sentence.length + 1;
+  }
+  return picked.join(" ");
+}
 /** Deterministic stand-in for an AI summary. No model is called. */
 export function simulateContributionSummary(card: Contribution, jobTitle: string) {
-  const sentences = (value: string, count: number, max: number) =>
-    value
-      .split(/(?<=[.!?])\s/)
-      .slice(0, count)
-      .map((sentence) => firstSentence(sentence, max))
-      .join(" ");
+  const problem = summarise(card.problem, 260, 2);
   return [
-    `Projekt: ${firstSentence(card.problem, 240)}`,
-    `Własna część: ${sentences(card.own, 2, 240)}`,
-    `Kluczowa decyzja: ${firstSentence(card.decision, 240)}`,
-    `Efekt: ${sentences(card.result, 2, 200)}`,
-    `Oferta: ${jobTitle}.`,
+    /^projekt\b/i.test(problem) ? problem : `Projekt: ${problem}`,
+    `Własna część: ${summarise(card.own, 320)}`,
+    `Kluczowa decyzja: ${summarise(card.decision, 260, 2)}`,
+    `Efekt: ${summarise(card.result, 280)}`,
+    `Zgłoszenie na stanowisko: ${jobTitle}.`,
   ].join(" ");
 }
 /** Deterministic stand-in for two AI interview questions. No model is called. */
 export function simulateContributionQuestions(card: Contribution): string[] {
+  const mentionsAi = /\b(AI|GPT|LLM|model|prompt|Claude|Copilot|agent)/i.test(
+    `${card.own} ${card.problem} ${card.decision}`,
+  );
+  const measured = /\d/.test(card.result);
   return [
-    `Proszę opowiedzieć krok po kroku, jak powstała ta część pracy: „${firstSentence(card.own, 140)}” Co było zrobione samodzielnie, a co przejęli inni lub AI?`,
-    `Jakie inne rozwiązania były brane pod uwagę przy decyzji: „${firstSentence(card.decision, 140)}” Po czym było widać, że to dobry wybór?`,
+    mentionsAi
+      ? "Jak krok po kroku powstawała część projektu opisana w karcie jako własna i które jej elementy przygotowali inni członkowie zespołu, a które narzędzia AI?"
+      : "Jak krok po kroku powstawała część projektu opisana w karcie jako własna i które jej elementy przygotowali inni członkowie zespołu?",
+    measured
+      ? "Jakie inne rozwiązania były rozważane przy kluczowej decyzji opisanej w karcie i jak zmierzono, że przyniosła ona podany wynik?"
+      : "Jakie inne rozwiązania były rozważane przy kluczowej decyzji opisanej w karcie i po czym było widać, że to dobry wybór?",
   ];
 }
 export const CONTRIBUTION_RESPONSE_DAYS = 3;
